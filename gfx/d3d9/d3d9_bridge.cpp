@@ -159,7 +159,7 @@ uint32_t hostBackBufferCount(uint32_t requested){
 // v0, v0 + 2(v1 - v0), v0 + 2(v2 - v0). Every attribute interpolates linearly, so the covered pixels
 // get the same values. AC_UP_TRI=0 turns this off.
 bool drawQuadAsTriangle(IDirect3DDevice9* device,uint32_t type,uint32_t prims,const void* data,uint32_t stride){
-    static int on=-1;if(on<0){const char* e=std::getenv("AC_UP_TRI");on=!(e&&*e=='0');}
+    static int on=-1;if(on<0){const char* e=std::getenv("AC_UP_TRI");on=!(e&&*e=='1');}
     if(!on||type!=D3DPT_TRIANGLESTRIP||prims!=2||!data||stride<16||stride>128||stride%4)return false;
     const uint32_t words=stride/4;float v[4][32];std::memcpy(v,data,4u*stride);  // rows of `words` floats
     auto f=[&](int i,uint32_t k)->float&{return reinterpret_cast<float*>(v)[i*words+k];};

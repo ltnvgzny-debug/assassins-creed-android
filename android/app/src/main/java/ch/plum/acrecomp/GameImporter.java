@@ -58,7 +58,7 @@ final class GameImporter {
         if (l.contains("..")) return false;
         if (l.startsWith("resources/") || l.startsWith("videos/")) return !l.endsWith("/");
         if (l.contains("/")) return false;
-        return l.equals("assassinscreed_dx9.exe") || l.endsWith(".forge") || l.endsWith(".map") || l.endsWith(".dll");
+        return l.equals("assassinscreed_dx9.exe") || l.equals("subtitles.json") || l.endsWith(".forge") || l.endsWith(".map") || l.endsWith(".dll");
     }
 
     static boolean installed(File dir) {
@@ -168,111 +168,76 @@ final class GameImporter {
             if (zipSize > freeBytes(dest) - (200L << 20))
                 return new Result(false, S.f(R.string.imp_no_space, zipSize / 1e9, freeBytes(dest) / 1e9), 0, 0);
             t0 = System.nanoTime(); done = 0;
-            int n = 0; boolean sawExe = false;
-            CountingStream counted;
-            try (InputStream raw = cr.openInputStream(zip)) {
-                // ZipInputStream reads 512 bytes at a time; straight from shared storage (FUSE /
-                // a SAF pipe) that is one slow system call each: 0.2 MB/s. A big buffer in between.
-                counted = new CountingStream(new java.io.BufferedInputStream(raw, 1 << 20));
-                try (ZipInputStream zin = new ZipInputStream(counted)) {
-                    ZipEntry e;
-                    while ((e = zin.getNextEntry()) != null) {
-                        if (cancelled) return new Result(false, S.t(R.string.imp_cancelled), n, done);
-                        if (e.isDirectory()) continue;
-                        String rel = strip(e.getName().replace('\\', '/'));
-                        if (rel == null || !wanted(rel)) continue;
-                        File out = new File(dest, rel);
-                        if (out.isFile() && e.getSize() >= 0 && out.length() == e.getSize()) { n++; continue; }
-                        copyZip(zin, out, rel, counted);
-                        n++;
-                        if (rel.equalsIgnoreCase("AssassinsCreed_Dx9.exe")) {
-                            sawExe = true;
-                            Result bad = checkExe();
-                            if (bad != null) return bad;
-                        }
+            int n = 0;
+            try (InputStream raw = cr.openInputStream(zip);
+                 ZipInputStream zin = new ZipInputStream(raw)) {
+                String prefix = null;
+                ZipEntry ze;
+                while ((ze = zin.getNextEntry()) != null) {
+                    if (cancelled) return new Result(false, S.t(R.string.imp_cancelled), n, done);
+                    String name = ze.getName().replace('\\', '/');
+                    if (ze.isDirectory() || name.contains("..")) continue;
+                    if (prefix == null) {
+                        String l = name.toLowerCase(Locale.ROOT);
+                        if (l.equals("assassinscreed_dx9.exe") || l.endsWith("/assassinscreed_dx9.exe"))
+                            prefix = name.substring(0, name.length() - "AssassinsCreed_Dx9.exe".length());
+                    }
+                    if (prefix == null) continue;
+                    if (!name.startsWith(prefix)) continue;
+                    String rel = name.substring(prefix.length());
+                    if (!wanted(rel)) continue;
+                    File out = new File(dest, rel);
+                    copy(zin, out, rel);
+                    n++;
+                    if (rel.equalsIgnoreCase("AssassinsCreed_Dx9.exe")) {
+                        Result bad = checkExe();
+                        if (bad != null) return bad;
                     }
                 }
             }
-            if (!sawExe && !new File(dest, "AssassinsCreed_Dx9.exe").isFile())
-                return new Result(false, S.t(R.string.imp_no_exe_zip), n, done);
+            if (n == 0) return new Result(false, S.t(R.string.imp_no_exe_dir), 0, 0);
             return finish(n);
         } catch (Exception e) {
             return new Result(false, S.f(R.string.imp_failed, e.getMessage()), 0, done);
         }
     }
 
-    /** Drops leading folders until the path starts with something of the game folder. */
-    private static String strip(String name) {
-        String s = name;
-        while (true) {
-            String first = s.contains("/") ? s.substring(0, s.indexOf('/')) : s;
-            String l = first.toLowerCase(Locale.ROOT);
-            if (l.equals("resources") || l.equals("videos") || (!s.contains("/") && wanted(s))) return s;
-            if (!s.contains("/")) return null;
-            s = s.substring(s.indexOf('/') + 1);
-        }
-    }
-
-    private static final class CountingStream extends java.io.FilterInputStream {
-        long count;
-        CountingStream(InputStream in) { super(in); }
-        @Override public int read() throws IOException { int r = super.read(); if (r >= 0) count++; return r; }
-        @Override public int read(byte[] b, int o, int l) throws IOException { int r = super.read(b, o, l); if (r > 0) count += r; return r; }
-        @Override public long skip(long n) throws IOException { long r = super.skip(n); if (r > 0) count += r; return r; }
-    }
-
-    // ------------------------------------------------------------------ common
-    private void copy(InputStream in, File out, String rel) throws IOException {
-        out.getParentFile().mkdirs();
-        File part = new File(out.getPath() + ".part");
-        try (OutputStream o = new FileOutputStream(part)) {
-            int k;
-            while ((k = in.read(buf)) > 0) {
-                if (cancelled) throw new IOException("abgebrochen");
-                o.write(buf, 0, k); done += k; tick(rel);
-            }
-        }
-        if (!part.renameTo(out)) { out.delete(); if (!part.renameTo(out)) throw new IOException("cannot write " + out); }
-    }
-
-    private void copyZip(ZipInputStream in, File out, String rel, CountingStream counted) throws IOException {
-        out.getParentFile().mkdirs();
-        File part = new File(out.getPath() + ".part");
-        try (OutputStream o = new FileOutputStream(part)) {
-            int k;
-            while ((k = in.read(buf)) > 0) {
-                if (cancelled) throw new IOException("abgebrochen");
-                o.write(buf, 0, k); done = counted.count; tick(rel);
-            }
-        }
-        if (!part.renameTo(out)) { out.delete(); if (!part.renameTo(out)) throw new IOException("cannot write " + out); }
-    }
-
-    private void tick(String rel) {
-        long now = System.nanoTime();
-        if (now - lastUi < 150_000_000L && done < total) return;
-        lastUi = now;
-        double s = (now - t0) / 1e9;
-        progress.update(rel, done, total, s > 0.5 ? (long) (done / s) : 0);
-    }
-
     private Result checkExe() throws IOException {
         File exe = new File(dest, "AssassinsCreed_Dx9.exe");
-        String h = sha256(exe);
-        if (!EXE_SHA256.equals(h)) {
-            exe.delete();
-            return new Result(false, S.f(R.string.imp_wrong_exe, EXE_SHA256.substring(0, 12), h.substring(0, 12)), 0, done);
+        if (!exe.isFile()) return null;
+        String got = sha256(exe);
+        if (!EXE_SHA256.equalsIgnoreCase(got)) {
+            return new Result(false, S.f(R.string.imp_bad_exe, EXE_SHA256.substring(0, 12), got.substring(0, 12)), 0, done);
         }
         return null;
     }
 
     private Result finish(int n) throws IOException {
-        if (!installed(dest)) return new Result(false, S.t(R.string.imp_incomplete), n, done);
-        File exe = new File(dest, "AssassinsCreed_Dx9.exe");
-        if (!EXE_SHA256.equals(sha256(exe))) return checkExe();
-        try (FileOutputStream o = new FileOutputStream(new File(dest, MARKER))) {
-            o.write(("sha256=" + EXE_SHA256 + "\nfiles=" + n + "\nbytes=" + done + "\n").getBytes("UTF-8"));
-        }
+        if (!installed(dest)) return new Result(false, S.t(R.string.imp_missing_data), n, done);
+        new File(dest, MARKER).createNewFile();
         return new Result(true, S.f(R.string.imp_done, n, done / 1e9), n, done);
+    }
+
+    private void copy(InputStream in, File out, String label) throws IOException {
+        File parent = out.getParentFile();
+        if (parent != null) parent.mkdirs();
+        try (OutputStream os = new FileOutputStream(out)) {
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                if (cancelled) throw new IOException("cancelled");
+                os.write(buf, 0, r);
+                done += r;
+                tick(label);
+            }
+        }
+    }
+
+    private void tick(String label) {
+        long now = System.nanoTime();
+        if (now - lastUi < 100_000_000L) return;
+        lastUi = now;
+        double sec = (now - t0) / 1e9;
+        long bps = sec > 0.05 ? (long) (done / sec) : 0;
+        if (progress != null) progress.update(label, done, total, bps);
     }
 }

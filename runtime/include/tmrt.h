@@ -69,6 +69,7 @@ static inline int tm_cpu_bound(void) { return 1; }
 void     tm_memdump_request(void);                 /* diagnostics: dump guest memory (F11) */
 int      tm_mem_init(void);                        /* reserve 4 GB + guard   */
 int      tm_mem_commit(uint32_t va, uint32_t size);/* make RW (host pages)   */
+int      tm_mem_readable(uint32_t va, uint32_t size); /* lock-free committed check */
 uint32_t tm_vm_alloc(uint32_t addr, uint32_t size, uint32_t type, uint32_t prot);
 int      tm_vm_free(uint32_t addr, uint32_t size, uint32_t type);
 int      tm_vm_query(uint32_t addr, uint32_t out_mbi);   /* MEMORY_BASIC_INFORMATION */

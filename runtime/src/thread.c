@@ -23,6 +23,9 @@ struct tm_thread {
     int priority;
     jmp_buf exit_jmp;
     pthread_t host;
+#ifdef RECOMP_CPU_STRUCT
+    recomp_cpu_t *cpu;
+#endif
 };
 
 #ifdef RECOMP_CPU_STRUCT
@@ -44,6 +47,8 @@ static tm_thread *g_threads[MAX_THREADS];
 tm_thread *tm_thread_self(void) { return T_SELF_OK ? t_self : NULL; }
 uint32_t tm_thread_teb(void) { return T_SELF_OK && t_self ? t_self->teb : 0; }
 uint32_t tm_thread_id(void) { return T_SELF_OK && t_self ? t_self->tid : 0; }
+int tm_thread_priority(void) { return T_SELF_OK && t_self ? t_self->priority : 0; }
+void tm_boost_self_priority(int prio) { if (T_SELF_OK && t_self && t_self->priority < prio) t_self->priority = prio; }
 uint32_t tm_peb(void) { return g_peb; }
 uint32_t tm_get_last_error(void) { return T_SELF_OK && t_self ? rd32(t_self->teb + 0x34) : 0; }
 void tm_set_last_error(uint32_t e) { if (T_SELF_OK && t_self) wr32(t_self->teb + 0x34, e); }
@@ -91,6 +96,11 @@ static tm_thread *thread_new(uint32_t stack_size) {
 
 static void bind_thread(tm_thread *t) {
     t_self = t;
+#ifdef RECOMP_CPU_STRUCT
+    pthread_mutex_lock(&g_tid_mu);
+    t->cpu = RECOMP_CPU;
+    pthread_mutex_unlock(&g_tid_mu);
+#endif
     g_fs_base = t->teb;
     g_esp = t->stack_hi - 64;
     g_ebp = 0;
@@ -114,6 +124,11 @@ uint32_t tm_thread_lookup_tid(uint32_t tid, tm_thread **out) {
 }
 
 static void thread_finish(tm_thread *t, uint32_t code) {
+#ifdef RECOMP_CPU_STRUCT
+    pthread_mutex_lock(&g_tid_mu);
+    t->cpu = NULL;
+    pthread_mutex_unlock(&g_tid_mu);
+#endif
     tm_sync_lock();
     t->exit_code = code;
     t->obj.signaled = 1;
@@ -233,10 +248,34 @@ int tm_tls_set(uint32_t i, uint32_t v) { if (i >= 64 || !T_SELF_OK || !t_self) r
 
 /* ------------------------------------------------ boot */
 /* TM_WATCHDOG=first[,every] (seconds): dump every live guest thread's state at
- * that time - where a run that looks stuck actually is. Each thread prints its
- * own registers and call trail from a signal handler (they are thread-local). */
-#include <signal.h>
-static void watchdog_sig(int sig) { (void)sig; tm_dump_state("watchdog"); }
+ * that time - where a run that looks stuck actually is. Reads each thread's
+ * bound recomp_cpu_t directly from the watchdog thread without sending SIGUSR2,
+ * avoiding async-signal mutex deadlocks and unmapped-page faults in JIT code. */
+static void watchdog_dump_thread(tm_thread *t) {
+#ifdef RECOMP_CPU_STRUCT
+    recomp_cpu_t *c = t->cpu;
+    if (!c) {
+        TM_ERR("==== watchdog thread %u (no bound guest cpu) ====", t->tid);
+        return;
+    }
+    uint32_t esp = c->c_esp;
+    TM_ERR("==== guest state (watchdog) thread %u (prio %d) ====", t->tid, t->priority);
+    TM_ERR("eax=%08X ebx=%08X ecx=%08X edx=%08X esi=%08X edi=%08X ebp=%08X esp=%08X fs=%08X",
+           c->c_eax, c->c_ebx, c->c_ecx, c->c_edx, c->c_esi, c->c_edi, c->c_ebp, esp, c->c_fs_base);
+    TM_ERR("current function %08X, icalls %u", c->c_cur_func, c->c_icall_count);
+    if (esp) {
+        char line[512]; int n = 0;
+        for (int k = 0; k < 16; k++) {
+            uint32_t va = esp + 4u * (uint32_t)k;
+            if (tm_mem_readable(va, 4)) n += snprintf(line + n, sizeof line - n, " %08X", rd32(va));
+            else n += snprintf(line + n, sizeof line - n, " ????????");
+        }
+        TM_ERR("stack:%s", line);
+    }
+#else
+    TM_ERR("==== watchdog thread %u (prio %d, start %08X) ====", t->tid, t->priority, t->start);
+#endif
+}
 static void *watchdog_main(void *arg) {
     int first = ((int *)arg)[0], every = ((int *)arg)[1];
     sleep((unsigned)first);
@@ -244,7 +283,8 @@ static void *watchdog_main(void *arg) {
         TM_ERR("==== watchdog: state of all guest threads ====");
         pthread_mutex_lock(&g_tid_mu);
         for (int i = 0; i < MAX_THREADS; i++)
-            if (g_threads[i] && g_threads[i]->exit_code == 259 && g_threads[i]->host) pthread_kill(g_threads[i]->host, SIGUSR2);
+            if (g_threads[i] && g_threads[i]->exit_code == 259 && g_threads[i]->host)
+                watchdog_dump_thread(g_threads[i]);
         pthread_mutex_unlock(&g_tid_mu);
         if (every <= 0) break;
         sleep((unsigned)every);
@@ -255,8 +295,6 @@ static void watchdog_start(void) {
     static int cfg[2];
     const char *e = getenv("TM_WATCHDOG");
     if (!e || sscanf(e, "%d,%d", &cfg[0], &cfg[1]) < 1 || cfg[0] <= 0) return;
-    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = watchdog_sig; sa.sa_flags = SA_RESTART;
-    sigaction(SIGUSR2, &sa, NULL);
     pthread_t t; pthread_create(&t, NULL, watchdog_main, cfg); pthread_detach(t);
 }
 

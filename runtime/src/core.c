@@ -8,6 +8,7 @@
 #include "ac_jit.h"
 #endif
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,19 +112,30 @@ void tm_dump_state(const char *why) {
     if (n) TM_ERR("icall ring:%s", line);
     if (g_esp) {
         n = 0;
-        for (int i = 0; i < 16; i++) n += snprintf(line + n, sizeof line - n, " %08X", rd32(g_esp + 4 * i));
+        for (int i = 0; i < 16; i++) {
+            uint32_t va = g_esp + 4u * (uint32_t)i;
+            if (tm_mem_readable(va, 4)) n += snprintf(line + n, sizeof line - n, " %08X", rd32(va));
+            else n += snprintf(line + n, sizeof line - n, " ????????");
+        }
         TM_ERR("stack:%s", line);
     }
     /* Dump the object each pointer register points at (first 20 dwords), to see
-     * corrupted this/arrays at a crash. */
+     * corrupted this/arrays at a crash. Guard every read with tm_mem_readable()
+     * so unmapped guard pages (e.g. base - 16 at stack start) never SIGSEGV. */
     struct { const char *nm; uint32_t v; } ptrs[] = {{"ebx", g_ebx}, {"esi", g_esi}, {"edi", g_edi}, {"ecx", g_ecx}};
     for (unsigned p = 0; p < 4; p++) {
         uint32_t base = ptrs[p].v;
-        if (base < 0x10000u || base >= 0xF0000000u) continue;
+        if (base < 0x10000u || base >= 0xF0000000u || !tm_mem_readable(base, 4)) continue;
         n = 0;
-        for (int i = 0; i < 20; i++) n += snprintf(line + n, sizeof line - n, " %08X", rd32(base + 4 * i));
-        TM_ERR("[%s=%08X] hdr{sz=%08X cls=%08X mg=%08X}:%s", ptrs[p].nm, base,
-               base >= 16 ? rd32(base - 16) : 0, base >= 16 ? rd32(base - 12) : 0, base >= 16 ? rd32(base - 8) : 0, line);
+        for (int i = 0; i < 20; i++) {
+            uint32_t va = base + 4u * (uint32_t)i;
+            if (tm_mem_readable(va, 4)) n += snprintf(line + n, sizeof line - n, " %08X", rd32(va));
+            else n += snprintf(line + n, sizeof line - n, " ????????");
+        }
+        uint32_t h_sz  = (base >= 16u && tm_mem_readable(base - 16u, 4)) ? rd32(base - 16u) : 0;
+        uint32_t h_cls = (base >= 12u && tm_mem_readable(base - 12u, 4)) ? rd32(base - 12u) : 0;
+        uint32_t h_mg  = (base >= 8u  && tm_mem_readable(base - 8u,  4)) ? rd32(base - 8u)  : 0;
+        TM_ERR("[%s=%08X] hdr{sz=%08X cls=%08X mg=%08X}:%s", ptrs[p].nm, base, h_sz, h_cls, h_mg, line);
     }
 #ifdef RECOMP_TRACE
     n = 0;
@@ -574,6 +586,8 @@ typedef struct tm_waiter {
     const void *const *keys;      /* sync waits: what the thread waits for; none = any wake */
     int nkeys;
     int granted;                  /* machine lock: ownership was handed to this waiter */
+    int priority;                 /* Win32 thread priority (higher runs first, e.g. DARE audio) */
+    uint64_t enqueue_grant;       /* g_mach_grants when queued (anti-starvation aging) */
 } tm_waiter;
 static __thread tm_waiter t_waiter;
 static __thread char t_waiter_init;
@@ -590,6 +604,8 @@ static tm_waiter *waiter_self(void) {
 static pthread_mutex_t g_mach_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mach_held;
 static tm_waiter *g_mach_head, *g_mach_tail;
+static atomic_int g_mach_waiters;
+static uint64_t g_mach_grants;
 
 /* Diagnostics (TM_FRAME_LOG, see sc_Present in the bridge): per thread, the time it spent
  * waiting for the machine (kind 0) and inside host file reads (kind 1). */
@@ -602,6 +618,8 @@ int tm_diag_on(void) {
 void tm_diag_add(int kind, uint64_t ns) { t_diag_ns[kind & 3] += ns; }
 uint64_t tm_diag_take(int kind) { uint64_t v = t_diag_ns[kind & 3]; t_diag_ns[kind & 3] = 0; return v; }
 
+extern int tm_thread_priority(void);
+int tm_machine_held(void) { return t_holds != 0; }
 void tm_machine_lock(void) {
     if (!tm_cpu_bound()) tm_cpu_bind();           /* first guest activity of this host thread */
     if (t_holds) tm_fatal("machine lock re-entered");
@@ -609,9 +627,25 @@ void tm_machine_lock(void) {
     if (!g_mach_held) g_mach_held = 1;
     else {
         tm_waiter *w = waiter_self();
-        w->granted = 0; w->next = NULL;
-        if (g_mach_tail) g_mach_tail->next = w; else g_mach_head = w;
-        g_mach_tail = w;
+        w->granted = 0; w->next = NULL; w->priority = tm_thread_priority();
+        w->enqueue_grant = g_mach_grants;
+        /* Priority-ordered FIFO: high-priority threads (e.g. DARE audio streaming)
+         * jump ahead of normal/low-priority waiters while equal-priority threads
+         * stay strictly FIFO. Anti-starvation aging in tm_machine_unlock() ensures
+         * lower-priority threads (e.g. Loading streaming .forge files) never starve. */
+        if (!g_mach_head) {
+            g_mach_head = g_mach_tail = w;
+        } else if (w->priority > g_mach_head->priority) {
+            w->next = g_mach_head;
+            g_mach_head = w;
+        } else {
+            tm_waiter *p = g_mach_head;
+            while (p->next && p->next->priority >= w->priority) p = p->next;
+            w->next = p->next;
+            p->next = w;
+            if (!w->next) g_mach_tail = w;
+        }
+        atomic_fetch_add_explicit(&g_mach_waiters, 1, memory_order_release);
         uint64_t t0 = g_diag > 0 ? tm_now_ns() : 0;
         while (!w->granted) pthread_cond_wait(&w->cv, &g_mach_mu);
         if (t0) t_diag_ns[0] += tm_now_ns() - t0;
@@ -626,19 +660,41 @@ void tm_machine_unlock(void) {
     pthread_mutex_lock(&g_mach_mu);
     tm_waiter *w = g_mach_head;
     if (w) {                                      /* stays held: it now belongs to w */
-        g_mach_head = w->next;
-        if (!g_mach_head) g_mach_tail = NULL;
-        w->granted = 1;
-        pthread_cond_signal(&w->cv);
+        /* Anti-starvation aging: if a queued lower-priority waiter has been bypassed
+         * by >= 4 grants, promote the oldest waiting thread ahead of g_mach_head
+         * (unless head is TIME_CRITICAL >= 15, e.g. audio feeder). */
+        tm_waiter *pick = w, *pick_prev = NULL;
+        if (w->priority < 15) {
+            tm_waiter *prev = w, *cur = w->next;
+            while (cur) {
+                if ((g_mach_grants - cur->enqueue_grant) >= 4u && cur->enqueue_grant < pick->enqueue_grant) {
+                    pick = cur;
+                    pick_prev = prev;
+                }
+                prev = cur;
+                cur = cur->next;
+            }
+        }
+        if (pick_prev) {
+            pick_prev->next = pick->next;
+            if (!pick->next) g_mach_tail = pick_prev;
+        } else {
+            g_mach_head = pick->next;
+            if (!g_mach_head) g_mach_tail = NULL;
+        }
+        pick->next = NULL;
+        atomic_fetch_sub_explicit(&g_mach_waiters, 1, memory_order_relaxed);
+        g_mach_grants++;
+        pick->granted = 1;
+        pthread_cond_signal(&pick->cv);
     } else g_mach_held = 0;
     pthread_mutex_unlock(&g_mach_mu);
 }
 
 int tm_machine_yield(void) {
-    /* Only hand over when another guest thread is actually queued for the machine lock.
-     * tm_machine_unlock() atomically transfers ownership to g_mach_head, so tm_machine_lock()
-     * blocks cleanly until that waiter finishes without a futile sched_yield() syscall. */
-    if (!t_holds || !g_mach_head) return 0;
+    /* Acquire load on atomic g_mach_waiters guarantees ARM64 visibility with zero lock
+     * overhead when uncontended; tm_machine_unlock() atomically transfers ownership. */
+    if (!t_holds || atomic_load_explicit(&g_mach_waiters, memory_order_acquire) <= 0) return 0;
     tm_machine_unlock();
     tm_machine_lock();
     return 1;

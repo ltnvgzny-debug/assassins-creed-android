@@ -670,7 +670,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         } catch (Exception ignored) { }
         sb.append("=== Assassin's Creed Android Diagnostic Header ===\n");
         sb.append("App: v").append(ver).append(" (code ").append(vc)
-          .append(nativeIsLazyJit() ? ", Lazy JIT acjit-v5" : ", AOT").append(")\n");
+          .append(nativeIsLazyJit() ? ", Lazy JIT acjit-v6" : ", AOT").append(")\n");
         sb.append("Device: ").append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL)
           .append(" (Android ").append(android.os.Build.VERSION.RELEASE)
           .append(" / API ").append(android.os.Build.VERSION.SDK_INT);

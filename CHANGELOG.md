@@ -1,10 +1,23 @@
 # Changelog
 
+## 0.5.8-lazy — 2026-12-13
+- **Fixed Solid Grey / Black 3D Scene & Character Vertex Spikes in Lazy JIT (`jit/src/lower.rs`, `jit/src/cache.rs`, Issue `#12`):**
+  - Reverted the dead-at-RET EFLAGS optimization introduced in `v0.5.2-lazy` (`acjit-v4`), which discarded live arithmetic EFLAGS across `RET`. In Ubisoft's Scimitar engine this corrupted bone matrices (`c120..c227 = 0x7FC00000`, causing giant character vertex spikes) and turned the 3D camera ViewProjection matrix (`c0..c3 = 0xFFC00000`) into `NaN` on camera handoff in `DataPC_Flashback_Paradise.forge` Part 2 (`GEHEN` / `SPRINTEN` / `KAMERA`) and `DataPC_Present_Room.forge` (Abstergo Lab), causing CPU frustum culling to stop rejecting meshes while the GPU clipped every 3D triangle to zero fragments (solid grey screen with 2D HUD intact).
+  - Bumped persistent Lazy JIT cache format to `ACJIT006` (`acjit-v6`) so existing `acjit-v5` device caches are invalidated automatically on upgrade, and updated the Copy Log diagnostic header (`MainActivity.java`) to `acjit-v6`.
+- **Cooperative Thread Scheduling, W^X Safety & Crash-Dump Fixes (ported from AC2):**
+  - Lowered `PAUSE` to `YieldCheck` and tightened backward-branch yield mask (`0xFFFF` → `0xFFF`) in `jit/src/lower.rs`, plus `sched_yield()` fallback in `Sleep(0)`/`SleepEx(0)`/`SwitchToThread()` (`runtime/src/k32_core.c`) to prevent spin-wait occlusion-query and loading starvation.
+  - Added atomic `g_mach_waiters` with priority-ordered FIFO and anti-starvation aging (`runtime/src/core.c`), lock-free `tm_mem_readable()` guards in `tm_dump_state` (`runtime/src/mem.c`), signal-safe `TM_WATCHDOG` (`runtime/src/thread.c`), and `MachineLockRelease` around Cranelift compilation before `WxArena::emit()` (`jit/src/lib.rs`).
+- **DXVK D3D9 Float Emulation Config (`android/native/jni_main.c`, `#12`):**
+  - Fixed generated `dxvk.conf` to use `d3d9.floatEmulation = True` (supported by DXVK 1.9.2b).
+- **Hardware & Host Verification (`v0.5.8`, `versionCode 30`, `0` lifted symbols):**
+  - **Host (`x86-64` + `llvmpipe`)**: `acjit-v5` reproduced `2,037` `[NAN_VS]` frames + solid grey Abstergo Lab; `acjit-v6` verified **0 `[NAN_VS]` frames** and full 3D in both `DataPC_Present_Room.forge` and `DataPC_Flashback_Paradise.forge` Part 2 (`GEHEN` / `SPRINTEN`).
+  - **Real Android Hardware (Samsung Galaxy Tab S8 Ultra, `SM-X900`, Adreno 730, Android 16, System Vulkan)**: clean upgrade from `v0.5.7` (code 21) → `v0.5.8` (code 30), fresh `acjit-v6` cache, verified full 3D rendering with zero grey screen and zero vertex spikes in **`DataPC_Flashback_Paradise.forge` Part 2 (`KAMERA` + Fountain Plaza, 43 DirectSound voices)** AND **`DataPC_Present_Room.forge` (Abstergo Lab past wake-up cutscene, Desmond / Dr. Vidic / Lucy, `27.8 fps`, `Present 0.3 ms`)**.
+
 ## 0.5.6-lazy — 2026-12-09
 - **Fixed Touch Coordinate Mismatch on Non-Native Resolutions (`runtime/src/user32.c`, Issue `#13`):**
   - Synchronized `GetClientRect()`, `GetWindowRect()`, `GetSystemMetrics()`, `SystemParametersInfo(SPI_GETWORKAREA)`, `GetMonitorInfo()`, and `tm_user32_client_size()` 1:1 with the active D3D9 render backbuffer size set by `tm_user32_set_render_size()` (on `CreateDevice` and `Reset`). Previously `tm_input_mouse()` scaled touches into the active backbuffer resolution (e.g. `1920×1080`) while `GetClientRect` still reported the native display size (e.g. `2608×1200`), causing touch hitboxes to shift heavily on non-native aspect/resolution modes.
 - **Strict D3D9 Float & `pow()` Emulation for Mali & Mobile GPUs (`android/native/jni_main.c`, Issues `#6`, `#12`, `#13`, `#14`):**
-  - Enabled `d3d9.floatEmulation = Strict` and `d3d9.strictPow = True` in the auto-generated `dxvk-ac.conf` to prevent IEEE NaN propagation (e.g. `0 * inf` / negative-base `pow()`) in Scimitar HDR post-processing passes that produced solid grey/blank intro screens on Mali GPUs and mobile Vulkan drivers.
+  - Versions 0.5.6 and 0.5.7 wrote `d3d9.floatEmulation = Strict` and `d3d9.strictPow = True`. DXVK 1.9.2b ignored `Strict`, leaving float emulation off by default.
 
 ## 0.5.5-lazy — 2026-12-07
 - **Custom Vulkan Driver Support (`VulkanDriverManager.java`, `Launcher.java`, `MainActivity.java`, `vk_driver.cpp`)**:

@@ -378,11 +378,6 @@ fn compute_live_flags(decoded: &DecodedFunction) -> (HashMap<u32, u32>, u32, boo
                     }
                     break;
                 }
-                FlowControl::Return => {
-                    // Win32 / MSVC x86-32 ABI: arithmetic EFLAGS are caller-saved (dead at RET).
-                    // External tail jumps / fallthroughs still conservatively set `exits_fn = true`.
-                    break;
-                }
                 _ => {
                     exits_fn = true;
                     break;
@@ -473,8 +468,7 @@ fn compute_live_flags(decoded: &DecodedFunction) -> (HashMap<u32, u32>, u32, boo
         }
     }
     let entry_kills_arith = (entry_killed & ALL_ARITH_FLAGS) == ALL_ARITH_FLAGS;
-    let has_tail_exit = blks.values().any(|b| b.exits_fn);
-    (per_pc, entry_live_in, entry_kills_arith || !has_tail_exit)
+    (per_pc, entry_live_in, entry_kills_arith)
 }
 
 #[derive(Clone, Copy)]
@@ -1264,11 +1258,12 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     fn emit_backedge_yield(&mut self) {
-        // Inline fast counter check; only calls C yield every 65,536 backward branches.
+        // Inline fast counter check; calls C yield every 4,096 backward branches
+        // so spinning guest threads cannot starve background I/O or audio threads.
         let cnt = self.b.ins().load(types::I32, mf_trusted(), self.cpu, 72); // c_backedges
         let ncnt = self.b.ins().iadd_imm(cnt, 1);
         self.b.ins().store(mf_trusted(), ncnt, self.cpu, 72);
-        let masked = self.b.ins().band_imm(ncnt, 0xFFFF);
+        let masked = self.b.ins().band_imm(ncnt, 0xFFF);
         let do_yield = self.b.create_block();
         let cont = self.b.create_block();
         self.b.ins().brif(masked, cont, &[], do_yield, &[]);
@@ -1320,8 +1315,15 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
         match m {
             // ---------------- NOPs & Fences ----------------
+            Mnemonic::Pause => {
+                // Cooperative yield on x86 spin-wait PAUSE so busy-waiting threads
+                // immediately hand off the global machine lock to queued waiters.
+                let gv = self.helper_gv(HelperId::YieldCheck);
+                let fptr = self.b.ins().symbol_value(types::I64, gv);
+                self.b.ins().call_indirect(self.sig_cpu_only, fptr, &[self.cpu]);
+                Ok(false)
+            }
             Mnemonic::Nop
-            | Mnemonic::Pause
             | Mnemonic::Prefetch
             | Mnemonic::Prefetchw
             | Mnemonic::Prefetcht0
@@ -2221,8 +2223,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                         self.write_gpr32(4, nesp);
                     }
                 }
-                // Win32 / MSVC x86-32 ABI: arithmetic flags are dead at RET (only flush DF if used).
-                self.flush_state_to_cpu(false);
+                self.flush_state_to_cpu(true);
                 self.b.ins().return_(&[ret_va]);
                 Ok(true)
             }

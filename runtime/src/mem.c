@@ -73,6 +73,21 @@ int tm_mem_commit(uint32_t va, uint32_t size) {
     return 0;
 }
 
+/* Lock-free committed-page check for crash/watchdog diagnostics so memory dumps
+ * never SIGSEGV on unmapped guest guard pages (e.g. stack guard pages). */
+int tm_mem_readable(uint32_t va, uint32_t size) {
+    if (!pg_state || !size) return 0;
+    if (va < 0x10000u) return 0;
+    uint64_t end = (uint64_t)va + (uint64_t)size;
+    if (end > 0x100000000ull) return 0;
+    uint32_t p0 = va >> 12;
+    uint32_t p1 = (uint32_t)((end - 1u) >> 12);
+    for (uint32_t p = p0; p <= p1; p++) {
+        if (pg_state[p] != PS_COMMITTED) return 0;
+    }
+    return 1;
+}
+
 static int range_state_is(uint32_t first, uint32_t n, int st) {
     for (uint32_t i = 0; i < n; i++) if (pg_state[first + i] != st) return 0;
     return 1;

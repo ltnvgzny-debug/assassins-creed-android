@@ -10,8 +10,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-const CACHE_MAGIC: &[u8; 8] = b"ACJIT005";
-const CACHE_VERSION: u32 = 5;
+const CACHE_MAGIC: &[u8; 8] = b"ACJIT006";
+const CACHE_VERSION: u32 = 6;
 const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH_BODY: u32 = 1;

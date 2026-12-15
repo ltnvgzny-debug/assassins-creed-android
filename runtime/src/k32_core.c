@@ -730,7 +730,14 @@ static void shim_GetExitCodeThread(void) { int ok; uint32_t c = tm_thread_exit_c
 static void shim_GetThreadId(void) { RET(tm_thread_handle_tid(ARG(0)), 1); }
 static void shim_Sleep(void) {
     uint32_t ms = ARG(0);
-    if (ms == 0) { tm_machine_yield(); RET(0, 1); }
+    if (ms == 0) {
+        if (!tm_machine_yield()) {
+            tm_machine_unlock();
+            sched_yield();
+            tm_machine_lock();
+        }
+        RET(0, 1);
+    }
     tm_machine_unlock();
     { struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
     tm_machine_lock();
@@ -738,13 +745,28 @@ static void shim_Sleep(void) {
 }
 static void shim_SleepEx(void) {
     uint32_t ms = ARG(0);
-    if (ms == 0) { tm_machine_yield(); RET(0, 2); }
+    if (ms == 0) {
+        if (!tm_machine_yield()) {
+            tm_machine_unlock();
+            sched_yield();
+            tm_machine_lock();
+        }
+        RET(0, 2);
+    }
     tm_machine_unlock();
     { struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
     tm_machine_lock();
     RET(0, 2);
 }
-static void shim_SwitchToThread(void) { RET((uint32_t)tm_machine_yield(), 0); }
+static void shim_SwitchToThread(void) {
+    int yielded = tm_machine_yield();
+    if (!yielded) {
+        tm_machine_unlock();
+        sched_yield();
+        tm_machine_lock();
+    }
+    RET((uint32_t)yielded, 0);
+}
 
 /* ------------------------------------------------------------ console */
 static void shim_GetStdHandle(void) { uint32_t n = ARG(0); RET(n == (uint32_t)-10 ? 0x10u : n == (uint32_t)-11 ? 0x14u : n == (uint32_t)-12 ? 0x18u : 0xFFFFFFFFu, 1); }
